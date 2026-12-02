@@ -3,7 +3,6 @@ package relay
 import (
 	"bytes"
 	"crypto/rand"
-	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -12,6 +11,10 @@ import (
 	"strings"
 	"time"
 )
+
+const relayUserAgent = "agent-relay/1.0"
+
+var relayHTTPClient = &http.Client{Timeout: 10 * time.Minute}
 
 // GeneratePasscode creates a random 6-character alphanumeric passphrase.
 func GeneratePasscode() string {
@@ -24,74 +27,180 @@ func GeneratePasscode() string {
 	return string(b)
 }
 
-// UploadEncryptedBundle encrypts bundle data with a passcode and uploads to an ephemeral relay.
-// Returns the sharing code (Key-Passcode) needed to retrieve and decrypt it.
+func generateRandomBinID() string {
+	const chars = "abcdefghijklmnopqrstuvwxyz0123456789"
+	b := make([]byte, 10)
+	_, _ = rand.Read(b)
+	for i := range b {
+		b[i] = chars[int(b[i])%len(chars)]
+	}
+	return "ar" + string(b)
+}
+
+type uploadProvider struct {
+	name string
+	fn   func(encrypted []byte, passcode string) (string, error)
+}
+
+// UploadEncryptedBundle encrypts bundle data with a passcode and uploads to an ephemeral relay with fallback.
+// Returns the sharing code needed to retrieve and decrypt it.
 func UploadEncryptedBundle(bundleBytes []byte, passcode string) (string, error) {
 	encrypted, err := EncryptPayload(bundleBytes, passcode)
 	if err != nil {
 		return "", fmt.Errorf("encryption failed: %w", err)
 	}
 
+	providers := []uploadProvider{
+		{name: "temp.sh", fn: uploadTempSh},
+		{name: "x0.at", fn: uploadX0At},
+		{name: "filebin.net", fn: uploadFilebin},
+	}
+
+	var errs []string
+	for _, p := range providers {
+		code, err := p.fn(encrypted, passcode)
+		if err == nil && code != "" {
+			return code, nil
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", p.name, err))
+	}
+
+	return "", fmt.Errorf("tous les relais ont échoué (%s)", strings.Join(errs, " ; "))
+}
+
+func buildMultipartBody(fieldName, fileName string, payload []byte) (*bytes.Buffer, string, error) {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
-	part, err := writer.CreateFormFile("files[]", "relay.bin")
+	part, err := writer.CreateFormFile(fieldName, fileName)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
-	if _, err := io.Copy(part, bytes.NewReader(encrypted)); err != nil {
-		return "", err
+	if _, err := io.Copy(part, bytes.NewReader(payload)); err != nil {
+		return nil, "", err
 	}
-	_ = writer.Close()
+	if err := writer.Close(); err != nil {
+		return nil, "", err
+	}
+	return &body, writer.FormDataContentType(), nil
+}
 
-	req, err := http.NewRequest("POST", "https://uguu.se/upload.php", &body)
+func uploadTempSh(encrypted []byte, passcode string) (string, error) {
+	body, contentType, err := buildMultipartBody("file", "relay.bin", encrypted)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	req.Header.Set("User-Agent", "agent-relay/1.0 (curl-compatible)")
 
-	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Do(req)
+	req, err := http.NewRequest("POST", "https://temp.sh/upload", bytes.NewReader(body.Bytes()))
 	if err != nil {
-		return "", fmt.Errorf("erreur réseau pendant le téléversement: %w", err)
+		return "", err
+	}
+	req.ContentLength = int64(body.Len())
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("User-Agent", relayUserAgent)
+
+	resp, err := relayHTTPClient.Do(req)
+	if err != nil {
+		return "", err
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("erreur lors de la lecture de la réponse: %w", err)
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
 	}
 
-	var res struct {
-		Success bool `json:"success"`
-		Files   []struct {
-			Name string `json:"name"`
-			URL  string `json:"url"`
-			Size int64  `json:"size"`
-		} `json:"files"`
+	rawURL := strings.TrimSpace(string(respBytes))
+	if !strings.HasPrefix(rawURL, "https://temp.sh/") {
+		return "", fmt.Errorf("réponse inattendue: %s", rawURL)
 	}
 
-	if err := json.Unmarshal(respBytes, &res); err != nil {
-		return "", fmt.Errorf("réponse inattendue du serveur de relais : %s", strings.TrimSpace(string(respBytes)))
-	}
-
-	if !res.Success || len(res.Files) == 0 || res.Files[0].URL == "" {
-		return "", fmt.Errorf("le serveur de relais a refusé l'envoi")
-	}
-
-	rawURL := res.Files[0].URL
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return "", fmt.Errorf("URL de relais invalide : %w", err)
+		return "", err
+	}
+	segments := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+	if len(segments) == 0 || segments[0] == "" {
+		return "", fmt.Errorf("ID introuvable dans l'URL: %s", rawURL)
 	}
 
-	// Host prefix e.g. "h" from "h.uguu.se"
-	hostPrefix := strings.TrimSuffix(parsed.Host, ".uguu.se")
-	filename := strings.TrimPrefix(parsed.Path, "/")
+	return fmt.Sprintf("ts_%s-%s", segments[0], passcode), nil
+}
 
-	// Format: <hostPrefix>_<filename>-<passcode>
-	code := fmt.Sprintf("%s_%s-%s", hostPrefix, filename, passcode)
-	return code, nil
+func uploadX0At(encrypted []byte, passcode string) (string, error) {
+	body, contentType, err := buildMultipartBody("file", "relay.bin", encrypted)
+	if err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequest("POST", "https://x0.at/", bytes.NewReader(body.Bytes()))
+	if err != nil {
+		return "", err
+	}
+	req.ContentLength = int64(body.Len())
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("User-Agent", relayUserAgent)
+
+	resp, err := relayHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	}
+
+	rawURL := strings.TrimSpace(string(respBytes))
+	if !strings.HasPrefix(rawURL, "https://x0.at/") {
+		return "", fmt.Errorf("réponse inattendue: %s", rawURL)
+	}
+
+	idx := strings.LastIndex(rawURL, "/")
+	if idx == -1 || idx == len(rawURL)-1 {
+		return "", fmt.Errorf("nom de fichier introuvable dans l'URL: %s", rawURL)
+	}
+	filename := rawURL[idx+1:]
+
+	return fmt.Sprintf("x0_%s-%s", filename, passcode), nil
+}
+
+func uploadFilebin(encrypted []byte, passcode string) (string, error) {
+	binID := generateRandomBinID()
+	uploadURL := fmt.Sprintf("https://filebin.net/%s/relay.bin", binID)
+
+	req, err := http.NewRequest("POST", uploadURL, bytes.NewReader(encrypted))
+	if err != nil {
+		return "", err
+	}
+	req.ContentLength = int64(len(encrypted))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("User-Agent", relayUserAgent)
+
+	resp, err := relayHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		respBytes, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	}
+
+	return fmt.Sprintf("fb_%s-%s", binID, passcode), nil
+}
+
+type downloadCandidate struct {
+	method  string
+	url     string
+	headers map[string]string
 }
 
 // DownloadEncryptedBundle downloads and decrypts a bundle given its sharing code.
@@ -105,32 +214,63 @@ func DownloadEncryptedBundle(shareCode string) ([]byte, error) {
 	key := shareCode[:idx]
 	passcode := shareCode[idx+1:]
 
-	var candidateURLs []string
-	if strings.HasPrefix(key, "http://") || strings.HasPrefix(key, "https://") {
-		candidateURLs = append(candidateURLs, key)
-	} else if strings.Contains(key, "_") {
+	var candidates []downloadCandidate
+	switch {
+	case strings.HasPrefix(key, "ts_"):
+		id := strings.TrimPrefix(key, "ts_")
+		// temp.sh returns an HTML download page on GET and raw binary only on POST.
+		candidates = append(candidates, downloadCandidate{
+			method: "POST",
+			url:    fmt.Sprintf("https://temp.sh/%s/relay.bin", id),
+		})
+	case strings.HasPrefix(key, "x0_"):
+		file := strings.TrimPrefix(key, "x0_")
+		candidates = append(candidates, downloadCandidate{
+			method: "GET",
+			url:    fmt.Sprintf("https://x0.at/%s", file),
+		})
+	case strings.HasPrefix(key, "fb_"):
+		bin := strings.TrimPrefix(key, "fb_")
+		candidates = append(candidates, downloadCandidate{
+			method:  "GET",
+			url:     fmt.Sprintf("https://filebin.net/%s/relay.bin", bin),
+			headers: map[string]string{"Cookie": "verified=2024-05-24"},
+		})
+	case strings.HasPrefix(key, "http://") || strings.HasPrefix(key, "https://"):
+		method := "GET"
+		if parsed, err := url.Parse(key); err == nil && strings.EqualFold(parsed.Host, "temp.sh") {
+			method = "POST"
+		}
+		candidates = append(candidates, downloadCandidate{method: method, url: key})
+	case strings.Contains(key, "_"):
 		parts := strings.SplitN(key, "_", 2)
-		candidateURLs = append(candidateURLs, fmt.Sprintf("https://%s.uguu.se/%s", parts[0], parts[1]))
-		candidateURLs = append(candidateURLs, fmt.Sprintf("https://h.uguu.se/%s", parts[1]))
-		candidateURLs = append(candidateURLs, fmt.Sprintf("https://n.uguu.se/%s", parts[1]))
-	} else {
-		candidateURLs = append(candidateURLs, "https://h.uguu.se/"+key)
-		candidateURLs = append(candidateURLs, "https://n.uguu.se/"+key)
+		candidates = append(candidates,
+			downloadCandidate{method: "GET", url: fmt.Sprintf("https://%s.uguu.se/%s", parts[0], parts[1])},
+			downloadCandidate{method: "GET", url: fmt.Sprintf("https://h.uguu.se/%s", parts[1])},
+			downloadCandidate{method: "GET", url: fmt.Sprintf("https://n.uguu.se/%s", parts[1])},
+		)
+	default:
+		candidates = append(candidates,
+			downloadCandidate{method: "GET", url: "https://h.uguu.se/" + key},
+			downloadCandidate{method: "GET", url: "https://n.uguu.se/" + key},
+		)
 	}
 
-	client := &http.Client{Timeout: 60 * time.Second}
 	var lastErr error
 	var cipherText []byte
 
-	for _, u := range candidateURLs {
-		req, err := http.NewRequest("GET", u, nil)
+	for _, c := range candidates {
+		req, err := http.NewRequest(c.method, c.url, nil)
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		req.Header.Set("User-Agent", "agent-relay/1.0 (curl-compatible)")
+		req.Header.Set("User-Agent", relayUserAgent)
+		for k, v := range c.headers {
+			req.Header.Set(k, v)
+		}
 
-		resp, err := client.Do(req)
+		resp, err := relayHTTPClient.Do(req)
 		if err != nil {
 			lastErr = err
 			continue
@@ -144,9 +284,14 @@ func DownloadEncryptedBundle(shareCode string) ([]byte, error) {
 				lastErr = nil
 				break
 			}
+			if err != nil {
+				lastErr = err
+			} else {
+				lastErr = fmt.Errorf("réponse vide sur %s", c.url)
+			}
 		} else {
 			resp.Body.Close()
-			lastErr = fmt.Errorf("HTTP %d sur %s", resp.StatusCode, u)
+			lastErr = fmt.Errorf("HTTP %d sur %s", resp.StatusCode, c.url)
 		}
 	}
 

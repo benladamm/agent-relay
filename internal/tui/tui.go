@@ -148,6 +148,16 @@ var (
 			MarginTop(1)
 )
 
+type relayUploadDoneMsg struct {
+	code string
+	err  error
+}
+
+type relayDownloadDoneMsg struct {
+	manifest *model.BundleManifest
+	err      error
+}
+
 type Model struct {
 	registry      *adapter.Registry
 	harnesses     []model.HarnessInfo
@@ -173,6 +183,7 @@ type Model struct {
 	shareCode     string
 
 	// Notifications
+	busy      bool
 	statusMsg string
 	errMsg    string
 	width     int
@@ -227,6 +238,36 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 
+	case relayUploadDoneMsg:
+		m.busy = false
+		if msg.err != nil {
+			m.statusMsg = ""
+			m.errMsg = fmt.Sprintf("Erreur envoi relais: %v", msg.err)
+		} else {
+			m.errMsg = ""
+			m.shareCode = msg.code
+			m.statusMsg = fmt.Sprintf("✓ Session chiffrée avec succès !\nCode de partage pour votre autre machine : %s", msg.code)
+		}
+		return m, nil
+
+	case relayDownloadDoneMsg:
+		m.busy = false
+		if msg.err != nil {
+			m.statusMsg = ""
+			m.errMsg = fmt.Sprintf("Erreur réception : %v", msg.err)
+		} else {
+			m.errMsg = ""
+			shortID := msg.manifest.SessionID
+			if len(shortID) > 8 {
+				shortID = shortID[:8]
+			}
+			m.statusMsg = fmt.Sprintf("✓ Session %s importée avec succès via Relay !", shortID)
+			m.currentScreen = ScreenProjects
+			m.receiveInput.Blur()
+			m.refreshProjects()
+		}
+		return m, nil
+
 	case tea.KeyMsg:
 		// 1. Text input in search mode
 		if m.isSearching {
@@ -255,41 +296,40 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.receiveInput.Blur()
 				return m, nil
 			case "enter":
+				if m.busy {
+					return m, nil
+				}
 				code := strings.TrimSpace(m.receiveInput.Value())
 				if code == "" {
 					m.errMsg = "Veuillez saisir un code valide"
 					return m, nil
 				}
-				m.statusMsg = "Téléchargement et déchiffrement du bundle en cours..."
-				plainBytes, err := relay.DownloadEncryptedBundle(code)
-				if err != nil {
-					m.errMsg = fmt.Sprintf("Erreur téléchargement : %v", err)
-					return m, nil
-				}
+				m.busy = true
+				m.errMsg = ""
+				m.statusMsg = "Téléchargement, déchiffrement et installation en cours..."
 
-				// Target project path
 				targetPath := "."
 				if m.selectedProj != nil && m.selectedProj.Path != "" {
 					targetPath = m.selectedProj.Path
 				}
+				reg := m.registry
 
-				// Find matching adapter
-				var ad adapter.Adapter
-				if peek, err := bundle.PeekManifest(plainBytes); err == nil {
-					ad, _ = m.registry.Get(peek.AgentName)
+				return m, func() tea.Msg {
+					plainBytes, err := relay.DownloadEncryptedBundle(code)
+					if err != nil {
+						return relayDownloadDoneMsg{err: err}
+					}
+
+					var ad adapter.Adapter
+					if peek, err := bundle.PeekManifest(plainBytes); err == nil {
+						ad, _ = reg.Get(peek.AgentName)
+					}
+					if ad == nil {
+						ad, _ = reg.Get("claude-code")
+					}
+					manifest, err := bundle.ImportBytes(ad, plainBytes, targetPath)
+					return relayDownloadDoneMsg{manifest: manifest, err: err}
 				}
-				if ad == nil {
-					ad, _ = m.registry.Get("claude-code")
-				}
-				manifest, err := bundle.ImportBytes(ad, plainBytes, targetPath)
-				if err != nil {
-					m.errMsg = fmt.Sprintf("Erreur import : %v", err)
-				} else {
-					m.statusMsg = fmt.Sprintf("✓ Session %s importée avec succès via Relay !", manifest.SessionID[:8])
-					m.currentScreen = ScreenProjects
-					m.refreshProjects()
-				}
-				return m, nil
 			default:
 				m.receiveInput, cmd = m.receiveInput.Update(msg)
 				return m, cmd
@@ -378,23 +418,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "s":
 			// Send / Relay encrypted bundle
+			if m.busy {
+				return m, nil
+			}
 			if m.currentScreen == ScreenSessions && len(m.sessions) > 0 && m.sessionCursor < len(m.sessions) && m.selectedProj != nil {
 				sel := m.sessions[m.sessionCursor]
 				ad, ok := m.registry.Get(sel.AgentName)
 				if ok {
-					m.statusMsg = "Chiffrement AES-256 et téléversement sur le relais en cours..."
-					data, err := bundle.ExportBytes(ad, sel, m.selectedProj.Path)
-					if err != nil {
-						m.errMsg = fmt.Sprintf("Erreur export: %v", err)
-						return m, nil
-					}
-					passcode := relay.GeneratePasscode()
-					code, err := relay.UploadEncryptedBundle(data, passcode)
-					if err != nil {
-						m.errMsg = fmt.Sprintf("Erreur envoi relais: %v", err)
-					} else {
-						m.shareCode = code
-						m.statusMsg = fmt.Sprintf("✓ Session chiffrée avec succès !\nCode de partage pour votre autre machine : %s", code)
+					m.busy = true
+					m.errMsg = ""
+					m.shareCode = ""
+					m.statusMsg = "Compression, chiffrement AES-256 et téléversement sur le relais en cours..."
+					projPath := m.selectedProj.Path
+
+					return m, func() tea.Msg {
+						data, err := bundle.ExportBytes(ad, sel, projPath)
+						if err != nil {
+							return relayUploadDoneMsg{err: err}
+						}
+						passcode := relay.GeneratePasscode()
+						code, err := relay.UploadEncryptedBundle(data, passcode)
+						return relayUploadDoneMsg{code: code, err: err}
 					}
 				}
 				return m, nil
@@ -455,6 +499,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					selSession := m.sessions[m.sessionCursor]
 					ad, ok := m.registry.Get(selSession.AgentName)
 					if ok {
+						m.errMsg = ""
 						out, err := bundle.Export(ad, selSession, m.selectedProj.Path, "")
 						if err != nil {
 							m.errMsg = fmt.Sprintf("Erreur export : %v", err)
@@ -541,9 +586,17 @@ func (m Model) View() string {
 
 	// Screen: Receive
 	if m.currentScreen == ScreenReceive {
-		b.WriteString("← [Échap] Retour   |   📥 RECEVOIR UN BUNDLE VIA CODE RELAY CHIFHRÉ\n\n")
+		b.WriteString("← [Échap] Retour   |   📥 RECEVOIR UN BUNDLE VIA CODE RELAY CHIFFRÉ\n\n")
 		b.WriteString("Entrez le code de partage généré sur l'autre machine :\n\n")
 		b.WriteString(m.receiveInput.View() + "\n\n")
+		if m.statusMsg != "" {
+			b.WriteString(successBanner.Render(m.statusMsg))
+			b.WriteString("\n")
+		}
+		if m.errMsg != "" {
+			b.WriteString(badgeLimit.Render(m.errMsg))
+			b.WriteString("\n")
+		}
 		b.WriteString(helpFooter.Render("Le bundle sera téléchargé, déchiffré via AES-256 et automatiquement installé sur cet OS.\n\n[Entrée] Télécharger & Installer  •  [Échap] Annuler"))
 		return b.String()
 	}
@@ -570,6 +623,14 @@ func (m Model) View() string {
 				}
 				b.WriteString("\n")
 			}
+		}
+		if m.statusMsg != "" {
+			b.WriteString(successBanner.Render(m.statusMsg))
+			b.WriteString("\n")
+		}
+		if m.errMsg != "" {
+			b.WriteString(badgeLimit.Render(m.errMsg))
+			b.WriteString("\n")
 		}
 		b.WriteString(helpFooter.Render("\n[↑/↓] Choisir  •  [Entrée] Importer et appliquer  •  [Échap] Annuler\n"))
 		return b.String()
